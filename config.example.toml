@@ -1,0 +1,107 @@
+# bay-floor settings: the documented defaults. Put this machine's values in
+# config.toml beside this file (git-ignored); only the keys you set there replace
+# these (tables merge key by key). GSPRO_FLOOR_CONFIG=<file> names a different
+# override file (tests use it). `python floor_config.py` shows what is in effect.
+
+[server]
+# The port the floor page and its settings are served on. bay-capture's [ports] floor
+# holds the same number (the iPad's FLOOR tab and the session windows use it).
+port = 7483
+
+[api]
+# Where the round comes from: bay-api (/v1/state), on this PC. The page builds the address
+# from the host it was opened on and this port. Keep equal to bay-api's [server] port;
+# its [access] app_ports must hold the floor's port above.
+port = 7486
+
+[ipad]
+# The iPad remote's page (bay-remote's [server] port), the one other page allowed to call
+# this service.
+port = 7484
+
+[paths]
+# Chrome, for open_floor.bat (the page is cast from a Chrome tab).
+chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+
+[state]
+# What the iPad's FLOOR tab picked (aids / layout / grid / path), saved here so a
+# restart keeps it. Relative paths are from this folder.
+file = "state.json"
+
+[floor]
+# The positions below are an example layout, from one projector over one mat. Measure yours as
+# described here, then change them in config.toml.
+#
+# The floor projection (floor_cast.html) draws on a 1920x1080 canvas
+# that is cast to a projector over the mat. Open /?debug to see every
+# tile outlined and named while you adjust these. After moving the projector, open
+# /?grid and photograph the floor from above: the labelled grid gives
+# the canvas coordinates of the mat, the launch monitor and the hitting strip.
+#
+# The ball-lie angles (UP / RIGHT) and the wind are drawn from the API's `screen`, which
+# the capture project reads off GSPro's screen; this service reads no screen.
+# The wind arrow is relative to the aim line (up = toward the target), not the compass,
+# so a wind tile turned rot = 270 like the side strips points the real way on the floor.
+# The name the iPad's FLOOR tab gives [floor.layout] beside [floor.variants].
+layout_label = "Standard"
+
+# Tiles on the canvas. pos = top-left anchor, size = box in the tile's own
+# orientation, rot = 270 to read along a side strip (rotates about the anchor).
+# wind: the arrow in an h x h square (left), the speed filling the rest.
+[floor.layout]
+course = { pos = [0, 1078], size = [1075, 239], rot = 270 }
+player = { pos = [245, 1078], size = [1075, 182], rot = 270 }
+next   = { pos = [1247, 1067], size = [1067, 182], rot = 270 }
+shot   = { pos = [525, 742], size = [721, 84], rot = 0 }
+lie    = { pos = [600, 608], size = [346, 134], rot = 0 }
+right  = { pos = [953, 672], size = [287, 63], rot = 0 }
+up     = { pos = [980, 603], size = [260, 62], rot = 0 }
+wind   = { pos = [430, 1000], size = [270, 94], rot = 270 }
+
+# Alternative layouts, picked on the iPad's FLOOR tab. Each is a label plus any
+# tiles from [floor.layout] to move (pos, size and rot). The
+# layout above is listed first, as layout_label.
+#   [floor.variants.mat]
+#   label = "Shot info on the mat"
+#   shot  = { pos = [835, 321], size = [721, 84], rot = 0 }
+[floor.variants]
+
+[floor.hit_area]
+# White hitting area, and the black bars marking the mat's edges inside it.
+x = 525
+y = 821
+w = 721
+h = 187
+
+[[floor.hit_bars]]
+x = 745
+w = 12
+
+[[floor.hit_bars]]
+x = 949
+w = 12
+
+[floor.aids]
+# Training aids drawn around the ball: a ring where the ball sits, a dashed
+# target line through it in both directions (to pick a spot ahead of or behind
+# the ball), and a dashed foot line parallel to it on the golfer's side. Read
+# ball off a /?grid photo; foot_offset is canvas px from the ball's
+# centre to the foot line (0 = none). On the lit hitting area lines are drawn
+# dark, elsewhere light.
+show = false
+ball = [1155, 542]
+ring = 34
+foot_offset = 360
+# Path lines, switched on from the iPad's FLOOR tab: two more lines through the
+# ball, path_angle degrees either side of the target line. The first colour is
+# the one heading right of the target past the ball (for a right-hander: an
+# in-to-out path), the second left. Drawn for a right-handed golfer.
+path_angle = 2
+path_colors = ["#dc2626", "#2563eb"]
+
+[floor.logo]
+# Optional PNG drawn on the gallery side. Leave file empty for none.
+file = ''
+pos = [1479, 1060]
+size = [627, 380]
+rot = 270

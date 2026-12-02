@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GSPro Floor</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 100%; height: 100vh;
+  background: #000;
+  display: flex; align-items: center; justify-content: center;
+  overflow: hidden;
+}
+#v { max-width: 100%; max-height: 100vh; display: block; background: #000; }
+#c { display: none; }
+#overlay {
+  position: fixed; inset: 0; pointer-events: none;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: flex-end;
+  padding-bottom: 20px; gap: 10px;
+}
+#fs-btn {
+  pointer-events: all;
+  padding: 10px 30px;
+  background: rgba(26,74,56,0.9); color: #a0c8b8;
+  border: 1px solid #1a4a38; border-radius: 6px;
+  font: 700 14px Arial, sans-serif; letter-spacing: .06em;
+  cursor: pointer;
+}
+#fs-btn:hover { background: #1a4a38; color: #fff; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<video id="v" autoplay muted playsinline></video>
+<div id="overlay">
+  <button id="fs-btn" onclick="document.getElementById('v').requestFullscreen()">
+    ⛳ GO FULLSCREEN — cast this tab first, then click here
+  </button>
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const video  = document.getElementById('v');
+video.srcObject = canvas.captureStream(30);
+
+document.addEventListener('fullscreenchange', () => {
+  document.getElementById('overlay').style.display =
+    document.fullscreenElement ? 'none' : 'flex';
+});
+
+const W = 1920, H = 1080;
+
+// ── Layout ────────────────────────────────────────────────────────────────────
+//
+// Set per sim in config.toml ([floor]) and applied by loadConfig() below; these
+// constants are only the fallback. The author's positions came from an OBS
+// "Floor" scene, with lie / UP / RIGHT moved above the shot line.
+// The OBS canvas was 1920×1080, unrotated, cast as-is; the projector (mounted
+// above, rotated) does the turning — same as this canvas.
+//
+//   pos   the element's top-left anchor on the canvas
+//   size  its box, in its own (possibly rotated) orientation
+//   rot   270 = turned to read along the floor strip; rotates about the anchor,
+//         so local x runs canvas-up and local y canvas-right
+//   data  renderer drawing the element from the API's /v1/state
+//
+
+const LAYOUT = [
+  // Left strip: course / hole bar at the far left, player up (with score) right under it.
+  { name: 'course', pos: [   0,   1078  ], size: [1075, 239], rot: 270, data: drawCourse },
+  { name: 'player', pos: [ 245,   1078  ], size: [1075, 182], rot: 270, data: drawPlayer },
+  // Right strip = gallery side: who's up next, full size.
+  { name: 'next',   pos: [1247,   1067  ], size: [1067, 182], rot: 270, data: drawNext },
+  { name: 'shot',   pos: [ 525,    742  ], size: [ 721,  84], rot: 0,   data: drawShot },
+  // Faces the golfer like the rest of the middle; left of the club, same height so the text matches it.
+  { name: 'lie',    pos: [ 600,    608  ], size: [ 346, 134], rot: 0,   data: drawLie },
+  // Ball-lie angles: bay-capture reads GSPro's UP / RIGHT panel off the screen (/v1/state screen.lie)
+  // and the tiles are drawn from those numbers. In the club's old spot (the club tile was
+  // dropped — unused), right edges on the shot line's.
+  { name: 'right',  pos: [ 953,    672  ], size: [ 287,  63], rot: 0, data: drawRight },
+  { name: 'up',     pos: [ 980,    603  ], size: [ 260,  62], rot: 0, data: drawUp },
+  // Wind (arrow + speed), from /v1/state screen.wind. GSPro draws the arrow relative to the
+  // aim line (up = toward the target), so turned 270 like the side strips it points the
+  // real way on the floor.
+  { name: 'wind',   pos: [ 430,   1000  ], size: [ 270,  94], rot: 270, data: drawWind },
+];
+const LOGO     = { pos: [1479, 1060], size: [627, 380], rot: 270 };   // 564×342 × 1.111, bottom of the gallery side (OBS spot)
+// White hitting area, widened to line up with the shot line (x 525–1246). The black
+// bars stay where the original OBS box's edges were (x 757 and 949), marking the mat.
+const HIT_AREA = { x: 525, y: 821, w: 721, h: 187 };   // nudged up 8 px on the floor, 2026-09-14
+const HIT_BARS = [{ x: 745, w: 12 }, { x: 949, w: 12 }];
+// Training aids: ring where the ball sits, target line through it, foot line on the golfer's side.
+const AIDS     = { show: false, ball: [0, 0], ring: 34, foot_offset: 360,
+                   path_angle: 2, path_colors: ['#dc2626', '#2563eb'] };
+
+const DEBUG = new URLSearchParams(location.search).has('debug');   // outlines + names
+// ?grid: canvas coordinates drawn on the floor -- photograph it from above to read off
+// where the mat, launch monitor and hitting strip land after the projector moves.
+const GRID  = new URLSearchParams(location.search).has('grid');
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+const FONT  = 'Bahnschrift, "Arial Narrow", Arial, sans-serif';
+const PANEL = '#000000';   // tile background — black on the floor (was GSPro's grey #1b2421)
+
+// Enter an element's local box: origin at its top-left, x along its width.
+function enter(el) {
+  ctx.save();
+  ctx.translate(el.pos[0], el.pos[1]);
+  if (el.rot) ctx.rotate(el.rot * Math.PI / 180);
+}
+
+function text(str, x, y, size, { weight = 700, color = '#fff', align = 'left', maxW } = {}) {
+  ctx.font = `${weight} ${size}px ${FONT}`;
+  ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.fillText(String(str), x, y, maxW);
+}
+
+function friendly(slug) {
+  return (slug || '').replace(/_gsp$/i, '').replace(/[_-]/g, ' ')
+                     .replace(/\b\w/g, c => c.toUpperCase()).trim();
+}
+
+// GSPro style: feet and inches ("4FT 0") on the green or under 12 ft, else yards.
+function fmtDist(m, onGreen) {
+  if (m == null) return null;
+  const ft = m * 3.28084;
+  if (onGreen || ft < 12) return `${Math.floor(ft)}FT ${Math.floor((ft % 1) * 12)}`;
+  return `${(m * 1.09361).toFixed(1)} YDS`;
+}
+function fmtElev(yd) {
+  if (yd == null) return null;
+  const a = Math.abs(yd);
+  const v = a < 1 ? `${Math.floor(a * 3)}FT ${Math.floor(((a * 3) % 1) * 12)}` : `${a.toFixed(1)}YDS`;
+  return { up: yd >= 0, v };
+}
+const ordinal = n => n + ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 100 > 10 && n % 100 < 14 ? 0 : n % 10] || 'th');
+const toParTxt = tp => tp === 0 ? 'E' : (tp > 0 ? '+' : '') + tp;
+
+// ── Data renderers (local box coordinates, w × h) ────────────────────────────
+
+// GSPro's top-right header: white hole-number box, then course / PAR · YDS.
+function drawCourse(w, h, d) {
+  if (d.hole == null || !d.courseName) return false;
+  const holeW = w * 0.225;  // GSPro's hole box: 108 of the header's 481 px
+  ctx.fillStyle = '#e9ebea'; ctx.fillRect(0, 0, holeW, h);
+  ctx.fillStyle = PANEL;     ctx.fillRect(holeW + 4, 0, w - holeW - 4, h);
+  text(d.hole, holeW / 2, h / 2, h * 0.62, { color: PANEL, align: 'center' });
+  const mid = holeW + 4 + (w - holeW - 4) / 2;
+  text(d.courseName, mid, h * 0.32, h * 0.36, { align: 'center', maxW: w - holeW - 40 });
+  if (d.par != null)   text(`PAR ${d.par}`,    holeW + 4 + (w - holeW) * 0.28, h * 0.76, h * 0.22, { weight: 600, align: 'center' });
+  if (d.yards != null) text(`${d.yards} YDS`, holeW + 4 + (w - holeW) * 0.72, h * 0.76, h * 0.22, { weight: 600, align: 'center' });
+  return true;
+}
+
+// The player up, with their score badge right after the name on the same line.
+// Only local x 0–1067 lands on the canvas (the rest runs off the top).
+function drawPlayer(w, h, d) {
+  if (!d.player) return false;
+  ctx.fillStyle = PANEL; ctx.fillRect(0, 0, 1067, h);
+  const size = h * 0.78;
+  ctx.font = `700 ${size}px ${FONT}`;
+  const nameW = Math.min(ctx.measureText(d.player).width, 700);
+  text(d.player, 40, h / 2 + 4, size, { maxW: 700 });
+  if (d.toPar != null) drawScore(40 + nameW + 40, 18, h - 36, d);
+  return true;
+}
+
+// Who plays after the player up — for the gallery.
+function drawNext(w, h, d) {
+  if (!d.next) return false;
+  ctx.fillStyle = PANEL; ctx.fillRect(0, 0, w, h);
+  // Name starts at the bottom of the screen (local x 40, like the player up); label after it.
+  const size = h * 0.78;
+  ctx.font = `700 ${size}px ${FONT}`;
+  const nameW = Math.min(ctx.measureText(d.next).width, 760);
+  text(d.next, 40, h / 2 + 4, size, { maxW: 760 });
+  text('UP NEXT', 40 + nameW + 36, h / 2 + 3, h * 0.36, { weight: 600, color: '#a0c8b8' });
+  return true;
+}
+
+// "Shot 2    147.6 YDS    ▲ 0FT 1" — GSPro's active-player row.
+function drawShot(w, h, d) {
+  if (d.shotNumber == null) return false;
+  ctx.fillStyle = PANEL; ctx.fillRect(0, 0, w, h);
+  const s = h * 0.62;
+  text(`Shot ${d.shotNumber}`, 14, h / 2 + 2, s, { maxW: 180 });
+  if (d.dist) text(d.dist, 215, h / 2 + 2, s, { maxW: 250 });
+  if (d.elev) {
+    const ax = 500, ay = h / 2, t = s * 0.3;
+    ctx.fillStyle = '#4ade3a'; ctx.beginPath();
+    if (d.elev.up) { ctx.moveTo(ax - t, ay + t); ctx.lineTo(ax + t, ay + t); ctx.lineTo(ax, ay - t); }
+    else           { ctx.moveTo(ax - t, ay - t); ctx.lineTo(ax + t, ay - t); ctx.lineTo(ax, ay + t); }
+    ctx.fill();
+    text(d.elev.v, ax + t + 10, h / 2 + 2, s, { maxW: w - (ax + t + 10) - 10 });
+  }
+  return true;
+}
+
+// Score badge: "E" / "+1" on the tee, "3rd (E)" mid-hole — in the player's colour.
+// Slot colours as seen on GSPro's scoreboard rows (1st red, green, blue, yellow).
+const PLAYER_COLOURS = ['#e3131b', '#1fb61f', '#1a4fd6', '#c8b400'];
+// Drawn inside drawPlayer at (x, y), h tall; width fits the text.
+function drawScore(x, y, h, d) {
+  const mid = d.shotNumber > 1;
+  const label = mid ? `${ordinal(d.shotNumber)} (${toParTxt(d.toPar)})` : toParTxt(d.toPar);
+  const size = h * (mid ? 0.5 : 0.72);
+  ctx.font = `700 ${size}px ${FONT}`;
+  const w = Math.max(h, ctx.measureText(label).width + h * 0.5);
+  ctx.fillStyle = PLAYER_COLOURS[(d.playerSlot ?? 0) % 4]; ctx.fillRect(x, y, w, h);
+  text(label, x + w / 2, y + h / 2 + 3, size, { align: 'center' });
+}
+
+// Selected club, from GSPro's pre-shot message to the launch monitor.
+function drawClub(w, h, d) {
+  if (!d.club) return false;
+  ctx.fillStyle = PANEL; ctx.fillRect(0, 0, w, h);
+  text(d.club, w / 2, h / 2 + 3, h * 0.5, { align: 'center', maxW: w - 20 });
+  return true;
+}
+
+// Lie the next shot is played from (Tee / Fairway / Rough / ...).
+// Left-justified like "Shot N"; same font size as the club (the boxes are the same height).
+function drawLie(w, h, d) {
+  if (!d.lie) return false;
+  ctx.fillStyle = PANEL; ctx.fillRect(0, 0, w, h);
+  const lie = d.lie.replace(/\b\w/g, c => c.toUpperCase());   // "Deep rough" -> "Deep Rough"
+  text(lie, 14, h / 2 + 3, h * 0.5, { maxW: w - 28 });
+  return true;
+}
+
+// Ball-lie angle tiles, from /v1/state screen.lie: "2.7° UP" / "0.4° RIGHT" as GSPro words it
+// (never a minus sign). Blank until a value has been read; kept while the panel fades.
+function drawAngle(w, h, deg, pos, neg) {
+  if (deg == null) return false;
+  ctx.fillStyle = PANEL; ctx.fillRect(0, 0, w, h);
+  const size = h * 0.7, num = `${Math.abs(deg).toFixed(1)}°`;
+  ctx.font = `700 ${size}px ${FONT}`;
+  const nw = ctx.measureText(num).width;
+  text(num, 14, h / 2 + 3, size);
+  text(deg >= 0 ? pos : neg, 14 + nw + 14, h / 2 + 3, size * 0.8, { weight: 600, color: '#a0c8b8', maxW: w - nw - 40 });
+  return true;
+}
+function drawUp(w, h, d)    { return drawAngle(w, h, d.angles?.up_deg,    'UP',    'DOWN'); }
+function drawRight(w, h, d) { return drawAngle(w, h, d.angles?.right_deg, 'RIGHT', 'LEFT'); }
+
+// Wind, from /v1/state screen.wind: the arrow in an h × h square (turned direction_deg clockwise from
+// "toward the target", as GSPro draws it) and the speed filling the rest. Drawn at every
+// speed, 0 included, as GSPro does.
+function drawWind(w, h, d) {
+  const wd = d.wind;
+  if (!wd || wd.speed == null) return false;
+  ctx.fillStyle = PANEL; ctx.fillRect(0, 0, w, h);
+  let x0 = 0;
+  if (wd.direction_deg != null) {
+    ctx.save();
+    ctx.translate(h / 2, h / 2); ctx.rotate(wd.direction_deg * Math.PI / 180);
+    const r = h * 0.38;
+    ctx.fillStyle = '#ff8a1f';
+    ctx.beginPath();                       // GSPro's arrow head: a tip, two wings and a notch
+    ctx.moveTo(0, -r); ctx.lineTo(r * 0.72, r * 0.9); ctx.lineTo(0, r * 0.42); ctx.lineTo(-r * 0.72, r * 0.9);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+    x0 = h;
+  }
+  const unit = (wd.unit || 'MPH').toUpperCase();
+  const num = Number.isInteger(wd.speed) ? wd.speed : wd.speed.toFixed(1);
+  text(`${num} ${unit}`, x0 + (w - x0) / 2, h / 2 + 3, h * 0.42, { align: 'center', maxW: w - x0 - 8 });
+  return true;
+}
+
+// ── State ─────────────────────────────────────────────────────────────────────
+let live = null, logoImg = null, picked = {};
+
+// This page's own server (bay-floor): config, what the iPad picked, the logo. Same host and port the page was served from.
+const SELF = `${location.protocol}//${location.host}`;
+// The round comes from bay-api: the same host, its own port, replaced by [api] port from
+// /config once that loads. Pages are opened from other devices, so never localhost.
+let API = `${location.protocol}//${location.hostname}:7486`;
+
+// Layout variants ([floor.variants]): named sets of tile positions the iPad's FLOOR
+// tab can swap in over floor.layout, e.g. the shot info on the mat or on the foam.
+const BASE = {};
+let VARIANTS = {}, variant = null;
+function applyVariant(name) {
+  variant = name;
+  const over = VARIANTS[name] || {};
+  for (const el of LAYOUT) Object.assign(el, BASE[el.name] || {}, over[el.name] || {});
+  dirty = true;
+}
+
+// Positions come from config.toml ([floor]) via /config and are applied over
+// the constants above, which stay as the fallback so the HUD still draws if the
+// config can't be fetched.
+async function loadConfig() {
+  try {
+    const full = await fetch(SELF + '/config', { cache: 'no-store' }).then(r => r.json());
+    if (full.api_port) API = `${location.protocol}//${location.hostname}:${full.api_port}`;
+    const cfg = full.floor;
+    for (const el of LAYOUT) Object.assign(el, cfg.layout[el.name] || {});
+    for (const el of LAYOUT) BASE[el.name] = { pos: el.pos, size: el.size, rot: el.rot || 0 };
+    VARIANTS = cfg.variants || {};
+    applyVariant(picked.layout || '');   // whatever the iPad has picked, if /state came first
+    Object.assign(LOGO, cfg.logo);
+    Object.assign(HIT_AREA, cfg.hit_area);
+    HIT_BARS.splice(0, HIT_BARS.length, ...cfg.hit_bars);
+    Object.assign(AIDS, cfg.aids);
+    if (cfg.has_logo) {
+      const img = new Image();
+      img.onload = () => { logoImg = img; dirty = true; };
+      img.src = SELF + '/logo.png';
+    }
+  } catch { /* keep the built-in layout */ }
+  dirty = true;
+}
+
+// Everything the HUD shows between turns (the turn in play): the golfer on the mat's next shot.
+function dataView() {
+  const turn = live?.turn;
+  if (!turn) return {};
+  const pid = turn.player?.index;
+  const dist = turn.distance || {};
+  const wind = live.screen?.wind, angles = live.screen?.lie;
+  return {
+    hole:       turn.hole,
+    par:        turn.par,
+    yards:      dist.hole_flat_yd != null ? Math.round(dist.hole_flat_yd) : null,
+    courseName: (live.round?.course_name || friendly(live.round?.course) || '').toUpperCase() || null,
+    player:     turn.player?.name || (pid != null ? `P${pid + 1}` : null),
+    playerSlot: pid,
+    // bay-rules works out who's next per rotation (incl. the next hole's first tee in play out)
+    next:       turn.next_up?.name ?? null,
+    lie:        turn.lie || null,
+    club:       live.club?.name || null,
+    shotNumber: turn.shot_number ?? null,
+    toPar:      turn.to_par ?? null,
+    dist:       fmtDist(dist.to_pin_m, turn.on_green),
+    elev:       turn.on_green ? null : fmtElev(dist.elevation_to_pin_yd),
+    // only what is drawn: a reading's age changes on every poll and must not cause a redraw
+    angles:     angles ? { up_deg: angles.up_deg, right_deg: angles.right_deg } : null,
+    wind:       wind ? { speed: wind.speed, unit: wind.unit, direction_deg: wind.direction_deg } : null,
+  };
+}
+
+// ── Draw ──────────────────────────────────────────────────────────────────────
+function draw() {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+
+  const d = dataView();
+
+  for (const el of LAYOUT) {
+    const [w, h] = el.size;
+    enter(el);
+    let drawn = false;
+    if (el.data) drawn = el.data(w, h, d) !== false;
+    if (DEBUG) {
+      ctx.strokeStyle = drawn ? '#22c55e' : '#ef4444'; ctx.lineWidth = 3;
+      ctx.strokeRect(0, 0, w, h);
+      text(el.name, 6, 16, 16, { color: ctx.strokeStyle });
+    }
+    ctx.restore();
+  }
+
+  if (logoImg) {
+    enter(LOGO);
+    ctx.drawImage(logoImg, 0, 0, LOGO.size[0], LOGO.size[1]);
+    ctx.restore();
+  }
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(HIT_AREA.x, HIT_AREA.y, HIT_AREA.w, HIT_AREA.h);
+  ctx.fillStyle = '#000000';
+  for (const b of HIT_BARS) ctx.fillRect(b.x, HIT_AREA.y, b.w, HIT_AREA.h);
+
+  // Picked on the iPad's FLOOR tab; auto = aids only while no turn is in play.
+  const aids = picked.aids || 'auto';
+  if (AIDS.show && (aids === 'on' || (aids === 'auto' && !live?.turn))) drawAids();
+  if (GRID || picked.grid) drawGrid();
+
+  // Status dot, top-right corner (off the mat; the course bar now fills the left edge).
+  // Green = the API is answering; Amber = it is, but the scoring service has not worked out
+  // the current round (so no turn can show); Grey = no API
+  ctx.beginPath();
+  ctx.arc(W - 14, 14, 7, 0, Math.PI * 2);
+  ctx.fillStyle = !live ? '#555' : (live.round && !live.turn_ready) ? '#f59e0b' : '#22c55e';
+  ctx.fill();
+}
+
+// Static, so the launch monitor's camera sees the same light every swing. Lines run
+// the width of the hitting area; dark where they cross it, light on the bare mat.
+// Path lines (iPad FLOOR tab) pass through the ball path_angle degrees either side of
+// the target line: path_colors[0] heads right of target past the ball (in-to-out for a
+// right-hander; the target is canvas-left, the golfer canvas-below), [1] left.
+function drawAids() {
+  const [bx, by] = AIDS.ball;
+  const x0 = HIT_AREA.x, x1 = HIT_AREA.x + HIT_AREA.w;
+  const onHit = y => y >= HIT_AREA.y && y <= HIT_AREA.y + HIT_AREA.h;
+  // y = y0 + slope * (x - bx); gap = length left out either side of the ball
+  const line = (y0, gap, slope = 0, color) => {
+    const at = x => y0 + slope * (x - bx);
+    const dx = gap / Math.hypot(1, slope);
+    ctx.strokeStyle = color || (onHit(y0) ? '#000' : '#9ca3af');
+    ctx.setLineDash([16, 12]);
+    ctx.beginPath();
+    if (gap) {   // stop short of the ring either side of the ball
+      ctx.moveTo(x0, at(x0)); ctx.lineTo(bx - dx, at(bx - dx));
+      ctx.moveTo(bx + dx, at(bx + dx)); ctx.lineTo(x1, at(x1));
+    } else { ctx.moveTo(x0, at(x0)); ctx.lineTo(x1, at(x1)); }
+    ctx.stroke();
+  };
+  ctx.save();
+  ctx.lineWidth = 4;
+  if (picked.path) {
+    const t = Math.tan(AIDS.path_angle * Math.PI / 180);
+    line(by, AIDS.ring + 10,  t, AIDS.path_colors[0]);
+    line(by, AIDS.ring + 10, -t, AIDS.path_colors[1]);
+  }
+  line(by, AIDS.ring + 10);
+  if (AIDS.foot_offset) line(by + AIDS.foot_offset);
+  ctx.setLineDash([]);
+  ctx.strokeStyle = onHit(by) ? '#000' : '#9ca3af';
+  ctx.beginPath(); ctx.arc(bx, by, AIDS.ring, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+}
+
+// Lines every 50 px (brighter every 100), each 100 labelled with its x / y.
+function drawGrid() {
+  for (let v = 0; v <= Math.max(W, H); v += 50) {
+    ctx.strokeStyle = v % 100 ? '#3b82f6' : '#facc15';
+    ctx.lineWidth = v % 100 ? 1 : 2;
+    if (v <= W) { ctx.beginPath(); ctx.moveTo(v, 0); ctx.lineTo(v, H); ctx.stroke(); }
+    if (v <= H) { ctx.beginPath(); ctx.moveTo(0, v); ctx.lineTo(W, v); ctx.stroke(); }
+  }
+  for (let x = 0; x < W; x += 100)
+    for (let y = 0; y < H; y += 100)
+      text(`${x},${y}`, x + 4, y + 14, 16, { color: '#facc15' });
+}
+
+// Redraw only when something changed — the cast stream repeats the last frame.
+let dirty = true;
+function frame() { if (dirty) { draw(); dirty = false; } requestAnimationFrame(frame); }
+requestAnimationFrame(frame);
+
+// ── Data fetch ──────────────────────────────────────────────────────────────
+let errs = 0, shown = '';
+
+// What the iPad picked (aids / layout / grid / path) is this server's, so it applies whether
+// or not the API answers.
+async function refreshPicked() {
+  try {
+    const next = await fetch(SELF + '/state', { cache: 'no-store' }).then(r => r.json());
+    if (JSON.stringify(next) === JSON.stringify(picked)) return;
+    picked = next; dirty = true;
+    const want = picked.layout || '';
+    if (want !== variant && Object.keys(BASE).length) applyVariant(want);
+  } catch { /* keep the last pick */ }
+}
+
+async function refreshLive() {
+  refreshPicked();
+  try {
+    const answer = await fetch(API + '/v1/state', { cache: 'no-store' });
+    if (!answer.ok) throw new Error(`API ${answer.status}`);
+    live = await answer.json();
+    // The answer carries clocks, so compare what would be drawn, not the text.
+    const next = JSON.stringify([dataView(), !!live.turn, !!live.round && !live.turn_ready]);
+    if (next !== shown) { shown = next; dirty = true; }
+    errs = 0;
+  } catch {
+    if (live) dirty = true;
+    live = null; shown = '';
+    if (++errs > 15) location.reload();
+  }
+}
+
+loadConfig();
+refreshLive();
+setInterval(refreshLive, 1500);
+setTimeout(() => location.reload(), 4 * 60 * 60 * 1000);
+</script>
+</body>
+</html>
