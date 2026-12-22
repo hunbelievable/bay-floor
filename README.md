@@ -3,7 +3,10 @@
 The floor projection: a 1920x1080 canvas cast to a projector over the hitting mat. It
 shows the golfer, the next player, the shot just played, wind and training aids, and is
 drawn in the browser from [bay-api](../bay-api)'s `/v1/state`, including the ball-lie angles
-and wind the capture project reads off GSPro's screen. This process reads no screen: it serves the
+and wind the capture project reads off GSPro's screen. It reads `/v1/state` when the API's event stream (`/v1/events`)
+says a shot, the turn, a hole or a round happened, or the club, slope or wind changed (`club.changed`,
+`screen.changed`), and again 2 s on; between events every 30 s, a safety read; every 1.5 s while the stream is
+down. Each read sends the ETag back, so an unchanged answer is a 304. This process reads no screen: it serves the
 page and the things only the floor knows.
 
 It needs bay-capture (collectors and projector), bay-rules (the turn) and bay-api
