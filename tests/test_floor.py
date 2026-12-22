@@ -113,5 +113,67 @@ class Http(unittest.TestCase):
         self.assertNotIn("capture_region", json.loads(call(self.port, "/config").read())["floor"])
 
 
+class EventRefresh(unittest.TestCase):
+    """The page reads bay-api on its events, not every 1.5 s, and keeps following the stream."""
+
+    def run_js(self, body):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        page = (Path(__file__).resolve().parent.parent / "floor_cast.html").read_text(encoding="utf-8")
+        code = page[page.index("const LIVE_EVENTS"):page.index("// What the iPad picked is the floor server's own")]
+        js = ("""
+          const timers = []; let cleared = 0;
+          globalThis.setTimeout = (f, ms) => { timers.push({ f, ms }); return timers.length; };
+          globalThis.clearTimeout = () => { cleared++; };
+          const made = [];
+          globalThis.EventSource = class { constructor(url) { this.url = url; this.on = {}; this.readyState = 0; made.push(this); }
+            addEventListener(t, f) { this.on[t] = f; } close() { this.closed = true; } };
+          EventSource.CLOSED = 2;
+          let live = null; const refreshLive = () => {};
+        """ + code + body)
+        r = subprocess.run([node, "-e", js], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_an_event_reads_now_and_again_while_the_screen_catches_up(self):
+        out = self.run_js("""
+          onApiEvent(); const first = timers.map(t => t.ms);
+          onApiEvent();                                   // the next event of a burst replaces the pending reads
+          console.log(JSON.stringify({ first, total: timers.length, cleared }));""")
+        self.assertEqual(out["first"], [300, 2000])
+        self.assertEqual((out["total"], out["cleared"]), (4, 2))
+
+    def test_with_the_stream_up_only_a_safety_read_is_left(self):
+        """The club, slope and wind have events now, so someone being up needs no faster read."""
+        out = self.run_js("""
+          const down = readEvery(); streamUp = true; const idle = readEvery();
+          live = { turn: { hole: 1 } }; const up = readEvery();
+          console.log(JSON.stringify({ down, idle, up }));""")
+        self.assertEqual((out["down"], out["idle"], out["up"]), (1500, 30000, 30000))
+
+    def test_the_stream_is_opened_again_when_refused(self):
+        out = self.run_js("""
+          const seen = [], links = [];
+          followApiEvents(() => 'http://x:7486/v1/events', LIVE_EVENTS, e => seen.push(e.type), up => links.push(up));
+          const es = made[0];
+          es.onopen(); es.on['turn.changed']({ type: 'turn.changed' });
+          es.readyState = 0; es.onerror();                // the browser reconnects by itself
+          const before = made.length + timers.length;
+          es.readyState = 2; es.onerror(); timers.shift().f();
+          console.log(JSON.stringify({ url: es.url, seen, links, before, after: made.length, closed: !!es.closed,
+                                       types: Object.keys(made[1].on) }));""")
+        self.assertEqual((out["url"], out["seen"], out["links"]), ("http://x:7486/v1/events", ["turn.changed"], [True, False, False]))
+        self.assertEqual((out["before"], out["after"], out["closed"]), (1, 2, True))
+        for t in ("turn.changed", "shot.recorded", "shot.rested", "hole.completed", "round.started", "round.ended",
+                  "club.changed", "screen.changed"):
+            self.assertIn(t, out["types"])
+
+    def test_no_fixed_poll_of_the_api_is_left(self):
+        page = (Path(__file__).resolve().parent.parent / "floor_cast.html").read_text(encoding="utf-8")
+        self.assertNotIn("setInterval(refreshLive", page)
+        self.assertNotIn("refreshPicked();\n  try", page)     # the iPad's picks are read on their own clock
+
+
 if __name__ == "__main__":
     unittest.main()

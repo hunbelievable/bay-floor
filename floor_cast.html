@@ -445,7 +445,7 @@ function frame() { if (dirty) { draw(); dirty = false; } requestAnimationFrame(f
 requestAnimationFrame(frame);
 
 // ── Data fetch ──────────────────────────────────────────────────────────────
-let errs = 0, shown = '';
+let errs = 0, shown = '', tag = null;
 
 // What the iPad picked (aids / layout / grid / path) is this server's, so it applies whether
 // or not the API answers.
@@ -460,10 +460,12 @@ async function refreshPicked() {
 }
 
 async function refreshLive() {
-  refreshPicked();
   try {
-    const answer = await fetch(API + '/v1/state', { cache: 'no-store' });
+    // The API tags each answer; sent back, it says 304 until something on the floor would change.
+    const answer = await fetch(API + '/v1/state', { cache: 'no-store', headers: tag && live ? { 'If-None-Match': tag } : {} });
+    if (answer.status === 304) { errs = 0; return; }
     if (!answer.ok) throw new Error(`API ${answer.status}`);
+    tag = answer.headers.get('ETag');
     live = await answer.json();
     // The answer carries clocks, so compare what would be drawn, not the text.
     const next = JSON.stringify([dataView(), !!live.turn, !!live.round && !live.turn_ready]);
@@ -476,9 +478,51 @@ async function refreshLive() {
   }
 }
 
-loadConfig();
-refreshLive();
-setInterval(refreshLive, 1500);
+// ── When to read: on bay-api's events (/v1/events) ──
+// An event (a shot, the turn, a hole, a round, the club GSPro hands the launch monitor, the slope and wind
+// read off GSPro's screen) reads at once and again 2 s on, for anything that lands just after it. Between
+// events: every 30 s, a safety read; the club and screen readings have events of their own (club.changed,
+// screen.changed). While the stream is down, every 1.5 s, as before.
+const LIVE_EVENTS = ['round.started', 'round.ended', 'turn.changed', 'shot.recorded', 'shot.rested',
+                     'hole.completed', 'penalty.opened', 'penalty.cleared',
+                     'club.changed', 'screen.changed'];
+const AFTER_EVENT_MS = [300, 2000];
+let streamUp = false, followUps = [];
+function onApiEvent() {                // a burst of events (shot, surface, hole, turn) makes one set of reads
+  followUps.forEach(clearTimeout);
+  followUps = AFTER_EVENT_MS.map(ms => setTimeout(refreshLive, ms));
+}
+function readEvery() { return !streamUp ? 1500 : 30000; }
+
+// bay-api's event stream: `onEvent` for each of `types`, `onLink(up)` when it opens or drops. The browser
+// reconnects by itself and resumes after the last event it saw; a stream the server refused (an API without
+// one, too many listeners) is opened again after a pause.
+function followApiEvents(url, types, onEvent, onLink) {
+  let es = null, pause = 2000;
+  const open = () => {
+    es = new EventSource(url());
+    for (const t of types) es.addEventListener(t, onEvent);
+    es.onopen = () => { pause = 2000; onLink(true); };
+    es.onerror = () => {
+      onLink(false);
+      if (es.readyState !== EventSource.CLOSED) return;
+      es.close();
+      setTimeout(open, pause);
+      pause = Math.min(pause * 2, 60000);
+    };
+  };
+  open();
+}
+
+// What the iPad picked is the floor server's own (no event stream): read every 1.5 s, as before.
+refreshPicked();
+setInterval(refreshPicked, 1500);
+loadConfig().then(() => followApiEvents(() => API + '/v1/events', LIVE_EVENTS, onApiEvent,
+  up => { if (up && !streamUp) onApiEvent(); streamUp = up; }));   // back up: catch up on what was missed
+(function baseRead() {
+  refreshLive();
+  setTimeout(baseRead, readEvery());
+})();
 setTimeout(() => location.reload(), 4 * 60 * 60 * 1000);
 </script>
 </body>
